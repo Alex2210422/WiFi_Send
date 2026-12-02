@@ -1,7 +1,11 @@
 package com.alex.wificam;
 
 import java.io.BufferedOutputStream;
+import java.io.File;
 import java.io.IOException;
+import java.io.RandomAccessFile;
+import java.util.Arrays;
+import java.util.Comparator;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
@@ -75,7 +79,8 @@ final class Server {
         try {
             s.setSoTimeout(15000);
             s.setTcpNoDelay(true);
-            String target = readPath(s.getInputStream());
+            String[] req = new String[1];
+            String target = readPath(s.getInputStream(), req);
             OutputStream out = new BufferedOutputStream(s.getOutputStream(), 65536);
             if (target == null) {
                 return;
@@ -94,7 +99,32 @@ final class Server {
                 json(out);
             } else if (path.equals("/rotate")) {
                 rotation = (rotation + 90) % 360;
+                cam.rotation = rotation;
                 json(out);
+            } else if (path.equals("/record")) {
+                cam.setRecording("1".equals(param(query, "on")));
+                json(out);
+            } else if (path.equals("/ev")) {
+                try {
+                    float v = Float.parseFloat(param(query, "v"));
+                    if (Float.isNaN(v)) {
+                        v = 0f;
+                    }
+                    cam.ev = Math.max(-2f, Math.min(2f, v));
+                    cam.applySettings();
+                } catch (Exception ignored) {
+                }
+                json(out);
+            } else if (path.equals("/night")) {
+                cam.night = "1".equals(param(query, "on"));
+                cam.applySettings();
+                json(out);
+            } else if (path.equals("/recs")) {
+                recs(out);
+            } else if (path.equals("/delall")) {
+                deleteAll(out);
+            } else if (path.startsWith("/rec/")) {
+                file(out, path.substring(5), req[0]);
             } else if (path.equals("/fps")) {
                 int v = intParam(query, "v", cam.fps);
                 if (v == 5 || v == 10 || v == 15 || v == 20 || v == 25 || v == 30) {
@@ -115,7 +145,7 @@ final class Server {
         }
     }
 
-    private static String readPath(InputStream in) throws IOException {
+    private static String readPath(InputStream in, String[] rangeOut) throws IOException {
         byte[] buf = new byte[8192];
         int n = 0;
         while (n < buf.length) {
@@ -131,11 +161,130 @@ final class Server {
         String head = new String(buf, 0, n, StandardCharsets.US_ASCII);
         int eol = head.indexOf("\r\n");
         String line = eol >= 0 ? head.substring(0, eol) : head;
+        for (String hl : head.split("\r\n")) {
+            if (hl.regionMatches(true, 0, "Range:", 0, 6)) {
+                rangeOut[0] = hl.substring(6).trim();
+            }
+        }
         String[] parts = line.split(" ");
         if (parts.length < 2) {
             return null;
         }
         return parts[1];
+    }
+
+    private static String param(String query, String name) {
+        for (String kv : query.split("&")) {
+            if (kv.startsWith(name + "=")) {
+                return kv.substring(name.length() + 1);
+            }
+        }
+        return "";
+    }
+
+    private File[] list() {
+        File[] fs = cam.dir().listFiles();
+        if (fs == null) {
+            return new File[0];
+        }
+        java.util.List<File> keep = new java.util.ArrayList<>();
+        for (File f : fs) {
+            if (f.isFile() && f.getName().endsWith(".mp4")) {
+                keep.add(f);
+            }
+        }
+        fs = keep.toArray(new File[0]);
+        Arrays.sort(fs, new Comparator<File>() {
+            @Override
+            public int compare(File a, File b) {
+                return b.getName().compareTo(a.getName());
+            }
+        });
+        return fs;
+    }
+
+    private void recs(OutputStream out) throws IOException {
+        File cur = cam.currentFile();
+        StringBuilder sb = new StringBuilder("[");
+        for (File f : list()) {
+            if (sb.length() > 1) {
+                sb.append(',');
+            }
+            sb.append("{\"name\":\"").append(f.getName())
+                    .append("\",\"size\":").append(f.length())
+                    .append(",\"live\":").append(cur != null && cur.getName().equals(f.getName()))
+                    .append('}');
+        }
+        sb.append(']');
+        send(out, "200 OK", "application/json", sb.toString().getBytes(StandardCharsets.UTF_8), null);
+    }
+
+    private void deleteAll(OutputStream out) throws IOException {
+        File cur = cam.currentFile();
+        for (File f : list()) {
+            if (cur == null || !cur.getName().equals(f.getName())) {
+                f.delete();
+            }
+        }
+        recs(out);
+    }
+
+    private void file(OutputStream out, String name, String range) throws IOException {
+        if (!name.matches("rec_[0-9_]+\\.mp4")) {
+            send(out, "404 Not Found", "text/plain", "Not found".getBytes(StandardCharsets.UTF_8), null);
+            return;
+        }
+        File f = new File(cam.dir(), name);
+        if (!f.isFile()) {
+            send(out, "404 Not Found", "text/plain", "Not found".getBytes(StandardCharsets.UTF_8), null);
+            return;
+        }
+        long len = f.length();
+        long start = 0;
+        long end = len - 1;
+        boolean partial = false;
+        if (range != null && range.startsWith("bytes=") && !range.contains(",")) {
+            String r = range.substring(6);
+            int dash = r.indexOf('-');
+            try {
+                if (dash == 0) {
+                    long n = Long.parseLong(r.substring(1));
+                    start = Math.max(0, len - n);
+                } else {
+                    start = Long.parseLong(r.substring(0, dash));
+                    if (dash < r.length() - 1) {
+                        end = Math.min(len - 1, Long.parseLong(r.substring(dash + 1)));
+                    }
+                }
+                partial = start <= end && start < len;
+            } catch (NumberFormatException ignored) {
+                start = 0;
+                end = len - 1;
+            }
+        }
+        long count = end - start + 1;
+        String head = "HTTP/1.1 " + (partial ? "206 Partial Content" : "200 OK") + "\r\n"
+                + "Content-Type: video/mp4\r\n"
+                + "Content-Length: " + count + "\r\n"
+                + "Accept-Ranges: bytes\r\n"
+                + (partial ? "Content-Range: bytes " + start + "-" + end + "/" + len + "\r\n" : "")
+                + "Content-Disposition: attachment; filename=\"" + name + "\"\r\n"
+                + "Connection: close\r\n\r\n";
+        out.write(head.getBytes(StandardCharsets.US_ASCII));
+        try (RandomAccessFile raf = new RandomAccessFile(f, "r")) {
+            raf.seek(start);
+            byte[] buf = new byte[65536];
+            long left = count;
+            while (left > 0) {
+                int n = raf.read(buf, 0, (int) Math.min(buf.length, left));
+                if (n < 0) {
+                    break;
+                }
+                out.write(buf, 0, n);
+                left -= n;
+            }
+        }
+        out.flush();
     }
 
     private static int intParam(String query, String name, int def) {
@@ -214,6 +363,12 @@ final class Server {
         String body = "{\"front\":" + cam.front
                 + ",\"rotation\":" + rotation
                 + ",\"fps\":" + cam.fps
+                + ",\"ev\":" + cam.ev
+                + ",\"evOk\":" + cam.evSupported()
+                + ",\"night\":" + cam.night
+                + ",\"rec\":" + cam.recordWanted
+                + ",\"recOn\":" + cam.isRecording()
+                + ",\"recSec\":" + (cam.isRecording() ? (System.currentTimeMillis() - cam.recStartedAt) / 1000 : 0)
                 + ",\"viewers\":" + viewers.get()
                 + ",\"error\":" + (err == null ? "null" : "\"" + err.replace("\\", "\\\\").replace("\"", "'") + "\"")
                 + "}";

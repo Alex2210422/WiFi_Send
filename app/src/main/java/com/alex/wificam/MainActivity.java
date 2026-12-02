@@ -220,6 +220,8 @@ public class MainActivity extends Activity {
             status.setText("Error: " + err);
         } else if (!on) {
             status.setText("Tap Start");
+        } else if (c != null && c.isRecording()) {
+            status.setText("\u25cf Recording" + (viewers > 0 ? " · watching: " + viewers : ""));
         } else if (viewers > 0) {
             status.setText("Watching: " + viewers + (c != null && c.front ? " · front camera" : " · back camera"));
         } else {
