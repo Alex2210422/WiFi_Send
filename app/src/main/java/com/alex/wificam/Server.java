@@ -75,11 +75,14 @@ final class Server {
         try {
             s.setSoTimeout(15000);
             s.setTcpNoDelay(true);
-            String path = readPath(s.getInputStream());
+            String target = readPath(s.getInputStream());
             OutputStream out = new BufferedOutputStream(s.getOutputStream(), 65536);
-            if (path == null) {
+            if (target == null) {
                 return;
             }
+            int q = target.indexOf('?');
+            String path = q >= 0 ? target.substring(0, q) : target;
+            String query = q >= 0 ? target.substring(q + 1) : "";
             if (path.equals("/") || path.equals("/index.html")) {
                 send(out, "200 OK", "text/html; charset=utf-8", Page.HTML.getBytes(StandardCharsets.UTF_8), null);
             } else if (path.equals("/stream")) {
@@ -91,6 +94,12 @@ final class Server {
                 json(out);
             } else if (path.equals("/rotate")) {
                 rotation = (rotation + 90) % 360;
+                json(out);
+            } else if (path.equals("/fps")) {
+                int v = intParam(query, "v", cam.fps);
+                if (v == 5 || v == 10 || v == 15 || v == 20 || v == 25 || v == 30) {
+                    cam.fps = v;
+                }
                 json(out);
             } else if (path.equals("/info")) {
                 json(out);
@@ -126,9 +135,20 @@ final class Server {
         if (parts.length < 2) {
             return null;
         }
-        String p = parts[1];
-        int q = p.indexOf('?');
-        return q >= 0 ? p.substring(0, q) : p;
+        return parts[1];
+    }
+
+    private static int intParam(String query, String name, int def) {
+        for (String kv : query.split("&")) {
+            if (kv.startsWith(name + "=")) {
+                try {
+                    return Integer.parseInt(kv.substring(name.length() + 1));
+                } catch (NumberFormatException e) {
+                    return def;
+                }
+            }
+        }
+        return def;
     }
 
     private void stream(OutputStream out) throws IOException {
@@ -193,6 +213,7 @@ final class Server {
         String err = cam.error;
         String body = "{\"front\":" + cam.front
                 + ",\"rotation\":" + rotation
+                + ",\"fps\":" + cam.fps
                 + ",\"viewers\":" + viewers.get()
                 + ",\"error\":" + (err == null ? "null" : "\"" + err.replace("\\", "\\\\").replace("\"", "'") + "\"")
                 + "}";

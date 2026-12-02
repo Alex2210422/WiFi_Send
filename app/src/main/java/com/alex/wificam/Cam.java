@@ -29,7 +29,6 @@ final class Cam {
 
     private static final int MAX_W = 1280;
     private static final int MAX_H = 720;
-    private static final int FPS = 12;
     private static final int QUALITY = 60;
     private static final long IDLE_MS = 8000;
 
@@ -46,6 +45,8 @@ final class Cam {
     private final ByteArrayOutputStream bos = new ByteArrayOutputStream(150000);
 
     volatile boolean front;
+    /** Target frames per second (5..30), chosen from the web page. */
+    volatile int fps = 15;
     volatile String error;
     private volatile long lastDemand;
 
@@ -280,7 +281,7 @@ final class Cam {
                     return;
                 }
                 long now = SystemClock.elapsedRealtime();
-                if (now - lastFrameAt < 1000 / FPS) {
+                if (now - lastFrameAt < 1000 / Math.max(1, fps) - 5) {
                     return;
                 }
                 lastFrameAt = now;
